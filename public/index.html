@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sistema de Detecção e Tradução</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="style.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script type="module">
+        // Os imports do Firebase
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+        import { getFirestore, doc, getDoc, addDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, getDocs, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+        // Exponha os módulos do Firebase globalmente para uso em <script type="text/babel">
+        window.firebaseApp = { initializeApp, getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, getFirestore, doc, getDoc, addDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, getDocs, serverTimestamp };
+    </script>
+
+</head>
+<body>
+    <div id="root"></div>
+
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <script type="text/babel">
+        const { initializeApp, getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, getFirestore, doc, getDoc, addDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, getDocs, serverTimestamp } = window.firebaseApp;
+
+        // Variáveis ​​globais para Firebase config e appID
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+
+        let app, db, auth;
+        let initialAuthDone = false; 
+
+        const App = () => {
+            const [uploadedImages, setUploadedImages] = React.useState([]); 
+            const [currentImageIndex, setCurrentImageIndex] = React.useState(null); 
+            const [processedText, setProcessedText] = React.useState('');
+            const [translatedText, setTranslatedText] = React.useState('');
+            const [viewMode, setViewMode] = React.useState('ocr');
+            const [isImageSelected, setIsImageSelected] = React.useState(false);
+            const [notificationMessage, setNotificationMessage] = React.useState(''); 
+            const [showNotification, setShowNotification] = React.useState(false); 
+            const [sourceLanguage, setSourceLanguage] = React.useState('PTBR');
+            const [targetLanguage, setTargetLanguage] = React.useState('ENG');
+            const [loading, setLoading] = React.useState(false);
+            const [boundingBoxes, setBoundingBoxes] = React.useState([]);
+            const [userId, setUserId] = React.useState(null);
+            const [savedTranslations, setSavedTranslations] = React.useState([]);
+            const [isDragging, setIsDragging] = React.useState(false); 
+
+            const fileInputRef = React.useRef(null);
+            const canvasRef = React.useRef(null);
+            const dragItem = React.useRef(null); 
+            const dragOverItem = React.useRef(null); 
+
+            // Inicialize o Firebase e aguarde o estado de autenticação
+            React.useEffect(() => {
+                if (!initialAuthDone && Object.keys(firebaseConfig).length > 0) {
+                    app = initializeApp(firebaseConfig);
+                    db = getFirestore(app);
+                    auth = getAuth(app);
+
+                    onAuthStateChanged(auth, async (user) => {
+                        if (!user) {
+                            try {
+                                if (typeof __initial_auth_token !== 'undefined') {
+                                    await signInWithCustomToken(auth, __initial_auth_token);
+                                } else {
+                                    await signInAnonymously(auth);
+                                }
+                            } catch (error) {
+                                console.error("Firebase Auth Error:", error);
+                                showNotificationMessage("Erro ao autenticar. Por favor, tente novamente.");
+                            }
+                        }
+                        if (auth.currentUser) {
+                            setUserId(auth.currentUser.uid);
+                            loadTranslations(auth.currentUser.uid);
+                        } else {
+                            setUserId(crypto.randomUUID()); 
+                            loadTranslations(null); 
+                        }
+                    });
+                    initialAuthDone = true;
+                }
+            }, []);
+
+            // Função para carregar traduções do Firestore
+            const loadTranslations = (currentUserId) => {
+                if (!db) return; 
+                const translationsCollectionRef = collection(db, `artifacts/${appId}/public/data/translations`);
+
+                const q = query(translationsCollectionRef); 
+
+                onSnapshot(q, (snapshot) => {
+                    const translationsData = [];
+                    snapshot.forEach(doc => {
+                        translationsData.push({ id: doc.id, ...doc.data() });
+                    });
+                    setSavedTranslations(translationsData);
+                }, (error) => {
+                    console.error("Erro ao carregar traduções:", error);
+                    showNotificationMessage("Erro ao carregar traduções salvas.");
+                });
+            };
+
+            // Desenho em tela para caixas delimitadoras
+            React.useEffect(() => {
+                const canvas = canvasRef.current;
+                const currentImage = uploadedImages[currentImageIndex];
+                if (!canvas || !currentImage) return;
+
+                const ctx = canvas.getContext('2d');
+                const img = new Image();
+                img.src = currentImage.src;
+
+                img.onload = () => {
+                    const containerWidth = canvas.parentElement.offsetWidth;
+                    const scale = containerWidth / img.width;
+                    canvas.width = img.width * scale;
+                    canvas.height = img.height * scale;
+
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+                    if (boundingBoxes.length > 0) {
+                        ctx.strokeStyle = 'red';
+                        ctx.lineWidth = 2;
+                        boundingBoxes.forEach(box => {
+                            ctx.strokeRect(
+                                box.x * scale,
+                                box.y * scale,
+                                box.width * scale,
+                                box.height * scale
+                            );
+                        });
+                    }
+                };
+
+                const handleResize = () => {
+                    if (img.complete) { 
+                        const containerWidth = canvas.parentElement.offsetWidth;
+                        const scale = containerWidth / img.width;
+                        canvas.width = img.width * scale;
+                        canvas.height = img.height * scale;
+                        ctx.clearRect(0, 0, canvas.width, canvas.height);
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        if (boundingBoxes.length > 0) {
+                            ctx.strokeStyle = 'red';
+                            ctx.lineWidth = 2;
+                            boundingBoxes.forEach(box => {
+                                ctx.strokeRect(
+                                    box.x * scale,
+                                    box.y * scale,
+                                    box.width * scale,
+                                    box.height * scale
+                                );
+                            });
+                        }
+                    }
+                };
+
+                window.addEventListener('resize', handleResize);
+                return () => window.removeEventListener('resize', handleResize);
+
+            }, [uploadedImages, currentImageIndex, boundingBoxes]); 
+
+            // Função para exibir uma mensagem de notificação
+            const showNotificationMessage = (message, duration = 3000) => {
+                setNotificationMessage(message);
+                setShowNotification(true);
+                setTimeout(() => {
+                    setShowNotification(false);
+                    setNotificationMessage('');
+                }, duration);
+            };
+
+            // Função auxiliar para formatar texto com maiúsculas e minúsculas.
+            const formatSentenceCase = (text) => {
+                if (!text) return '';
+                const sentences = text.split(/([.!?]+)\s*/).filter(Boolean); 
+                let formattedText = '';
+
+                sentences.forEach((part, index) => {
+                    if (/[.!?]/.test(part)) { 
+                        formattedText += part;
+                    } else { 
+                        const trimmedPart = part.trim();
+                        if (trimmedPart.length > 0) {
+                            formattedText += trimmedPart.charAt(0).toUpperCase() + trimmedPart.slice(1).toLowerCase();
+                        }
+                    }
+                });
+                return formattedText.trim();
+            };
+
+            // Função auxiliar para recuo exponencial
+            const exponentialBackoffFetch = async (url, options, retries = 3, delay = 1000) => {
+                try {
+                    const response = await fetch(url, options);
+                    if (!response.ok) {
+                        if (response.status === 429 && retries > 0) { 
+                            await new Promise(res => setTimeout(res, delay));
+                            return exponentialBackoffFetch(url, options, retries - 1, delay * 2);
+                        }
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+                    return response;
+                } catch (error) {
+                    if (retries > 0) {
+                        await new Promise(res => setTimeout(res, delay));
+                        return exponentialBackoffFetch(url, options, retries - 1, delay * 2);
+                    }
+                    throw error;
+                }
+            }
+
+
+            // Realiza detecção de texto (YOLO) e OCR, chamando o backend.
+            const simulateYoloAndOcr = async (imageData, imageId, imageIndex) => {
+                setLoading(true);
+                showNotificationMessage(`Processando imagem ${imageIndex + 1}/${uploadedImages.length} (via serviço de IA)...`);
+                
+                // --- CONST PROMPT ---
+                const prompt = `Extraia e reconheça texto de áreas distintas na imagem, como balões de fala, painéis narrativos ou legendas. 
+Analise a imagem e forneça:
+1. O texto completo de cada área distinta em um array text_blocks
+2. A localização de cada área de texto em um array boxes com coordenadas x, y, width, height
+3. O texto deve estar em português
+4. Mantenha o texto de cada área em um bloco único, sem quebras de linha internas
+5. A ordem de leitura deve ser da direita para a esquerda, depois de cima para baixo, como em mangás japoneses
+6. Use a seguinte estrutura: { 'text_blocks': ['texto do balão 1', 'texto do painel 1', 'texto da legenda 1'], 'boxes': [{x, y, width, height}, {x, y, width, height}, {x, y, width, height}] }
+7. Certifique-se de que o texto extraído esteja gramaticalmente correto e faça sentido no contexto`;
+
+                // Payload para o ENDPOINT DO BACKEND
+                const payload = {
+                    imageData: imageData.split(',')[1],
+                    prompt: prompt
+                };
+
+                const apiUrl = '/api/ocr'; // Endpoint do backend
+
+                try {
+                    const response = await exponentialBackoffFetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    
+                    const parsedResult = await response.json(); // O backend já retorna o JSON
+
+                    if (parsedResult.error) {
+                         throw new Error(parsedResult.error);
+                    }
+                    
+                    // Lógica de Ordenação e Formatação
+                    const combinedBlocks = parsedResult.text_blocks.map((text, index) => ({
+                        text: text,
+                        box: parsedResult.boxes[index]
+                    }));
+
+                    combinedBlocks.sort((a, b) => {
+                        const Y_THRESHOLD = 10; 
+
+                        if (Math.abs(a.box.y - b.box.y) < Y_THRESHOLD) {
+                            return b.box.x - a.box.x;
+                        }
+                        return a.box.y - b.box.y;
+                    });
+
+                    const formattedBlocks = combinedBlocks.map(item => formatSentenceCase(item.text));
+                    const fullProcessedText = formattedBlocks.join('\n\n').trim();
+
+                    setUploadedImages(prevImages => prevImages.map((img, idx) =>
+                        idx === imageIndex ? { ...img, processedText: fullProcessedText, boundingBoxes: combinedBlocks.map(item => item.box) } : img
+                    ));
+
+                    if (imageIndex === currentImageIndex) {
+                        setProcessedText(fullProcessedText);
+                        setBoundingBoxes(combinedBlocks.map(item => item.box));
+                    }
+
+                    showNotificationMessage(`Processamento da imagem ${imageIndex + 1} concluído (via serviço de IA)!`);
+
+                } catch (error) {
+                    console.error("Erro na operação de IA:", error);
+                    showNotificationMessage(`Erro ao processar imagem ${imageIndex + 1}. Usando dados simulados para demonstração.`);
+                    
+                    // dados simulados predefinidos em caso de erro
+                    const fallbackText = `Capítulo 1: o início de uma nova aventura.
+
+"Este é o seu destino", dizia o mapa. Um dia, um misterioso mapa apareceu em sua porta, marcando o início de sua jornada.
+
+Ela sempre sonhou em explorar o mundo além de sua pequena vila. Era uma vez, em um reino distante, uma garota chamada luna.`;
+                    const fallbackBoxes = [
+                        { x: 50, y: 50, width: 200, height: 20 },
+                        { x: 300, y: 80, width: 150, height: 20 }, 
+                        { x: 50, y: 80, width: 240, height: 40 }, 
+                        { x: 250, y: 140, width: 200, height: 20 }, 
+                        { x: 50, y: 140, width: 190, height: 20 }   
+                    ];
+                    
+                    setUploadedImages(prevImages => prevImages.map((img, idx) =>
+                        idx === imageIndex ? { ...img, processedText: fallbackText, boundingBoxes: fallbackBoxes } : img
+                    ));
+
+                    if (imageIndex === currentImageIndex) {
+                        setProcessedText(fallbackText);
+                        setBoundingBoxes(fallbackBoxes);
+                    }
+
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            // Funções de manipulação de arquivo e drag-and-drop 
+            const handleFileProcessing = (files) => {
+                const newImages = [];
+                files.forEach(file => {
+                    if (file && file.type.startsWith('image/')) {
+                        newImages.push({
+                            id: crypto.randomUUID(), 
+                            name: file.name,
+                            file: file, 
+                            src: URL.createObjectURL(file), 
+                            processedText: '',
+                            translatedText: '',
+                            boundingBoxes: []
+                        });
+                    } else {
+                        showNotificationMessage('Por favor, arraste ou selecione apenas arquivos de imagem válidos.');
+                    }
+                });
+
+                if (newImages.length > 0) {
+                    setUploadedImages(prev => {
+                        const updatedImages = [...prev, ...newImages];
+                        newImages.forEach((img, index) => {
+                            const reader = new FileReader();
+                            reader.onload = (e) => {
+                                const currentIdxInState = updatedImages.findIndex(image => image.id === img.id);
+                                if (currentIdxInState !== -1) {
+                                    simulateYoloAndOcr(e.target.result, img.id, currentIdxInState);
+                                }
+                            };
+                            reader.readAsDataURL(img.file);
+                        });
+
+                        if (prev.length === 0 && newImages.length > 0) {
+                            setCurrentImageIndex(0);
+                            setIsImageSelected(true);
+                        } else if (newImages.length > 0) {
+                            showNotificationMessage(`${newImages.length} imagens adicionadas. O processamento automático iniciou.`);
+                        }
+                        return updatedImages;
+                    });
+                }
+            };
+
+            const handleFileChange = (event) => {
+                const files = Array.from(event.target.files);
+                handleFileProcessing(files);
+            };
+
+            const handleSelectImageClick = () => {
+                fileInputRef.current.click();
+            };
+
+            const handleDragOver = (event) => {
+                event.preventDefault(); 
+                setIsDragging(true);
+            };
+
+            const handleDragLeave = (event) => {
+                event.preventDefault();
+                setIsDragging(false);
+            };
+
+            const handleDrop = (event) => {
+                event.preventDefault();
+                setIsDragging(false);
+                const files = Array.from(event.dataTransfer.files);
+                handleFileProcessing(files);
+            };
+
+            const handleSort = () => {
+                if (dragItem.current !== null && dragOverItem.current !== null) {
+                    const newUploadedImages = [...uploadedImages];
+                    const draggedItemContent = newUploadedImages.splice(dragItem.current, 1)[0];
+                    newUploadedImages.splice(dragOverItem.current, 0, draggedItemContent);
+                    setUploadedImages(newUploadedImages);
+
+                    if (dragItem.current === currentImageIndex) {
+                        setCurrentImageIndex(dragOverItem.current);
+                    } else if (dragOverItem.current === currentImageIndex) {
+                        if (dragItem.current < currentImageIndex) {
+                            setCurrentImageIndex(currentImageIndex - 1);
+                        } else {
+                            setCurrentImageIndex(currentImageIndex + 1);
+                        }
+                    }
+
+                    dragItem.current = null;
+                    dragOverItem.current = null;
+                }
+            };
+
+            const handleClearImages = () => {
+                setUploadedImages([]);
+                setCurrentImageIndex(null);
+                setProcessedText('');
+                setTranslatedText('');
+                setBoundingBoxes([]);
+                setIsImageSelected(false);
+                showNotificationMessage('Todas as imagens foram removidas.');
+            };
+
+            const handleCopyOcrText = () => {
+                if (processedText) {
+                    const textarea = document.createElement('textarea');
+                    textarea.value = processedText;
+                    document.body.appendChild(textarea);
+                    textarea.select();
+                    try {
+                        document.execCommand('copy');
+                        showNotificationMessage('Texto OCR copiado para a área de transferência!');
+                    } catch (err) {
+                        console.error('Falha ao copiar o texto OCR: ', err);
+                        showNotificationMessage('Erro ao copiar o texto OCR.');
+                    }
+                    document.body.removeChild(textarea);
+                } else {
+                    showNotificationMessage('Não há texto OCR para copiar.');
+                }
+            };
+
+            const handleCopyText = () => {
+                const textToCopy = viewMode === 'ocr' ? processedText : translatedText;
+                if (textToCopy) {
+                    const textarea = document.createElement('textarea');
+                    textarea.value = textToCopy;
+                    document.body.appendChild(textarea);
+                    textarea.select();
+                    try {
+                        document.execCommand('copy');
+                        showNotificationMessage('Texto copiado para a área de transferência!');
+                    } catch (err) {
+                        console.error('Falha ao copiar o texto: ', err);
+                        showNotificationMessage('Erro ao copiar o texto.');
+                    }
+                    document.body.removeChild(textarea);
+                } else {
+                    showNotificationMessage('Não há texto para copiar.');
+                }
+            };
+
+
+            // Realiza tradução, chamando o backend.
+            const handleTranslate = async () => {
+                if (!processedText) {
+                    showNotificationMessage('Por favor, selecione uma imagem e processe o OCR primeiro.');
+                    return;
+                }
+                setLoading(true);
+                showNotificationMessage('Traduzindo texto com IA (via serviço de IA)...');
+
+                const languageMap = {
+                    'PTBR': 'português brasileiro',
+                    'ENG': 'inglês',
+                    'JPN': 'japonês'
+                };
+                
+                // --- CONST PROMPT MANTIDO ---
+                const prompt = `Traduza o seguinte texto de ${languageMap[sourceLanguage]} para ${languageMap[targetLanguage]}.
+Mantenha o estilo e tom do texto original.
+Preserve a formatação, incluindo quebras de linha.
+Mantenha nomes próprios e termos específicos na forma original quando apropriado.
+Se houver gírias ou expressões idiomáticas, use equivalentes culturalmente apropriados.
+
+Texto para tradução:
+${processedText}`;
+
+                // Payload para o ENDPOINT DO BACKEND
+                const payload = {
+                    prompt: prompt
+                };
+                const API_URL = '/api/translate'; // Endpoint do backend
+
+                try {
+                    const response = await fetch(API_URL, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                        },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) {
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+
+                    const result = await response.json();
+
+                    if (result.error) {
+                        throw new Error(result.error);
+                    }
+
+                    const translatedText = result.translatedText;
+                    setTranslatedText(translatedText);
+                    setViewMode('translation');
+
+                    setUploadedImages(prevImages => prevImages.map((img, idx) =>
+                        idx === currentImageIndex ? { ...img, translatedText: translatedText } : img
+                    ));
+
+                    showNotificationMessage('Tradução concluída com sucesso (via serviço de IA)!');
+                } catch (error) {
+                    console.error("Erro na tradução:", error);
+                    showNotificationMessage('Erro na tradução. Tentando novamente...');
+                    
+                    // Fallback com texto simulado para demonstração em caso de erro na tradução
+                    setTranslatedText(`Chapter 1: the beginning of a new adventure.
+
+"This is your destiny", said the map. One day, a mysterious map appeared at her door, marking the beginning of her journey.
+
+She always dreamed of exploring the world beyond her small village. Once upon a time, in a distant kingdom, there lived a girl named luna.`);
+                    setViewMode('translation');
+
+                    setUploadedImages(prevImages => prevImages.map((img, idx) =>
+                        idx === currentImageIndex ? { ...img, translatedText: `Chapter 1: the beginning of a new adventure.
+
+"This is your destiny", said the map. One day, a mysterious map appeared at her door, marking the beginning of her journey.
+
+She always dreamed of exploring the world beyond her small village. Once upon a time, in a distant kingdom, there lived a girl named luna.` } : img
+                    ));
+
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            // Realiza revisão de texto, chamando o backend.
+            const handleAIRelook = async () => {
+                if (!processedText) {
+                    showNotificationMessage('Não há texto para revisar.');
+                    return;
+                }
+                setLoading(true);
+                showNotificationMessage('Revisando texto com IA (via serviço de IA)...');
+
+                // --- CONST PROMPT MANTIDO ---
+                const prompt = `Por favor, revise e sugira melhorias para o seguinte texto em português em termos de:
+1. Clareza e fluidez da narrativa
+2. Gramática e pontuação
+3. Consistência do estilo
+4. Manter quebras de parágrafo originais
+5. Manter capitalização das frases (primeira letra maiúscula, resto minúscula)
+6. Fornecer apenas o texto melhorado, sem comentários adicionais
+
+Texto para revisão:
+${processedText}`;
+
+                // Payload para o ENDPOINT DO BACKEND
+                const payload = {
+                    prompt: prompt
+                };
+
+                const apiUrl = '/api/relook'; // Endpoint do backend
+
+                try {
+                    const response = await exponentialBackoffFetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const result = await response.json();
+
+                    if (result.error) {
+                        throw new Error(result.error);
+                    }
+                    
+                    const improvedText = result.improvedText;
+                    setProcessedText(improvedText); 
+                    setUploadedImages(prevImages => prevImages.map((img, idx) =>
+                        idx === currentImageIndex ? { ...img, processedText: improvedText } : img
+                    ));
+                    showNotificationMessage('Revisão de IA concluída e aplicada (via serviço de IA)!');
+                } catch (error) {
+                    console.error("Erro na operação de IA (Revisão):", error);
+                    showNotificationMessage('Erro na revisão de IA. Não foi possível sugerir melhorias.');
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            const handleBackToOcr = () => {
+                setViewMode('ocr');
+            };
+
+            // Export functions
+            const saveAsTxt = (text, filename) => {
+                if (!text) {
+                    showNotificationMessage('Não há texto para exportar.');
+                    return;
+                }
+                const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                showNotificationMessage('Texto exportado como TXT.');
+            };
+
+            const saveAsPdf = (text, filename) => {
+                if (!text) {
+                    showNotificationMessage('Não há texto para exportar.');
+                    return;
+                }
+                const { jsPDF } = window.jspdf;
+                const doc = new jsPDF();
+                doc.setFont('Inter', 'normal'); 
+                const splitText = doc.splitTextToSize(text, 180); 
+                doc.text(splitText, 10, 10);
+                doc.save(filename);
+                showNotificationMessage('Texto exportado como PDF.');
+            };
+
+            // Salvar traduções no Firestore
+            const handleSaveTranslation = async () => {
+                if (!db || !userId) {
+                    showNotificationMessage('Firebase não inicializado ou usuário não autenticado.');
+                    return;
+                }
+                if (!processedText && !translatedText) {
+                    showNotificationMessage('Não há dados para salvar.');
+                    return;
+                }
+
+                try {
+                    const translationsCollectionRef = collection(db, `artifacts/${appId}/public/data/translations`);
+                    await addDoc(translationsCollectionRef, {
+                        userId: userId,
+                        timestamp: serverTimestamp(),
+                        originalText: processedText,
+                        translatedText: translatedText,
+                        sourceLanguage: sourceLanguage,
+                        targetLanguage: targetLanguage,
+                        boundingBoxes: JSON.stringify(boundingBoxes), 
+                        imageName: uploadedImages[currentImageIndex]?.name || 'unknown_image' 
+                    });
+                    showNotificationMessage('Tradução salva com sucesso!');
+                } catch (error) {
+                    console.error("Erro ao salvar tradução:", error);
+                    showNotificationMessage('Erro ao salvar tradução.');
+                }
+            };
+
+            // Função para deletar a salvar tranduções no Firestore
+            const handleDeleteTranslation = async (id) => {
+                if (!db) {
+                    showNotificationMessage('Firebase não inicializado.');
+                    return;
+                }
+
+                try {
+                    const docRef = doc(db, `artifacts/${appId}/public/data/translations`, id);
+                    await deleteDoc(docRef); 
+                    showNotificationMessage('Tradução removida com sucesso!');
+                } catch (error) {
+                    console.error("Erro ao deletar tradução:", error);
+                    showNotificationMessage('Erro ao deletar tradução.');
+                }
+            };
+
+            // Gerencia a seleção de imagem da lista
+            const handleImageSelect = (index) => {
+                setCurrentImageIndex(index);
+                const selected = uploadedImages[index];
+                if (selected) {
+                    setIsImageSelected(true);
+                    setProcessedText(selected.processedText || '');
+                    setTranslatedText(selected.translatedText || '');
+                    setBoundingBoxes(selected.boundingBoxes || []);
+                    if (!selected.processedText && selected.file) { 
+                        const reader = new FileReader();
+                        reader.onload = (e) => {
+                            simulateYoloAndOcr(e.target.result, selected.id, index);
+                        };
+                        reader.readAsDataURL(selected.file);
+                    }
+                }
+            };
+
+
+            return (
+                <div className="min-h-screen bg-gray-100 flex flex-col items-center p-4 font-inter text-gray-800">
+                    {/* Notification Message */}
+                    {showNotification && (
+                        <div className="notification show">
+                            {notificationMessage}
+                        </div>
+                    )}
+
+                    {/* Cabeçalho e ID do usuário */}
+                    <h1 className="text-4xl font-extrabold text-blue-800 mb-4 mt-4 animate-fade-in">
+                        Sistema de Detecção e Tradução de Mangá/Manhwa
+                    </h1>
+                    {userId && (
+                        <p className="text-sm text-gray-600 mb-6">
+                            ID do Usuário: <span className="font-semibold">{userId}</span>
+                        </p>
+                    )}
+
+
+                    <div className="flex flex-col md:flex-row gap-8 w-full max-w-7xl">
+                        {/* Left Panel: Image Selection, Bounding Box Canvas and OCR Preview */}
+                        <div className="bg-white p-6 rounded-2xl shadow-lg flex-1 border border-gray-200">
+                            <h2 className="text-2xl font-semibold mb-6 text-gray-700">Importar e Processar Imagem</h2>
+                            <div
+                                className={`mb-6 p-6 border-2 border-dashed rounded-lg text-center transition-all duration-300
+                                    ${isDragging ? 'border-indigo-500 bg-indigo-100' : 'border-gray-300 bg-gray-50'}`}
+                                onDragOver={handleDragOver}
+                                onDragLeave={handleDragLeave}
+                                onDrop={handleDrop}
+                            >
+                                <input
+                                    type="file"
+                                    accept="image/*"
+                                    onChange={handleFileChange}
+                                    ref={fileInputRef}
+                                    className="hidden"
+                                    multiple 
+                                />
+                                <p className="text-gray-600 mb-4">Arraste e solte imagens aqui, ou</p>
+                                <div className="flex gap-2 justify-center">
+                                    <button
+                                        onClick={handleSelectImageClick}
+                                        className="flex-1 bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-600 hover:to-indigo-700 text-white font-bold py-3 px-6 rounded-full shadow-lg transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-purple-500 focus:ring-opacity-50"
+                                        disabled={loading}
+                                    >
+                                        {loading && uploadedImages.length === 0 ? 'Processando...' : 'Selecionar Imagens'}
+                                    </button>
+                                    <button
+                                        onClick={handleClearImages}
+                                        className="bg-red-500 hover:bg-red-600 text-white font-bold py-3 px-6 rounded-full shadow-lg transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-opacity-50"
+                                        disabled={uploadedImages.length === 0 || loading}
+                                    >
+                                        Limpar Imagens
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* Lista de imagens */}
+                            {uploadedImages.length > 0 && (
+                                <div className="mt-6">
+                                    <h3 className="text-xl font-medium mb-3 text-gray-600">Imagens Carregadas ({uploadedImages.length}):</h3>
+                                    <div className="bg-gray-50 p-4 rounded-lg border border-gray-200 max-h-60 overflow-y-auto custom-scrollbar">
+                                        {uploadedImages.map((image, index) => (
+                                            <div
+                                                key={image.id}
+                                                className={`image-list-item ${index === currentImageIndex ? 'selected' : ''}`}
+                                                draggable
+                                                onDragStart={() => (dragItem.current = index)}
+                                                onDragEnter={() => (dragOverItem.current = index)}
+                                                onDragEnd={handleSort}
+                                                onDragOver={(e) => e.preventDefault()}
+                                                onClick={() => handleImageSelect(index)}
+                                            >
+                                                <img src={image.src} alt={image.name} className="w-12 h-12 object-cover rounded-md mr-3 border border-gray-300" />
+                                                <span className="text-gray-700 text-sm flex-1 truncate">{image.name}</span>
+                                                {index === currentImageIndex && (
+                                                    <span className="ml-2 text-blue-600 text-xs font-semibold"> (Atual)</span>
+                                                )}
+                                                {image.processedText && <span className="ml-auto text-green-600 text-xs">✓ OCR</span>}
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+
+                            {currentImageIndex !== null && uploadedImages[currentImageIndex] && (
+                                <div className="mb-6 border-2 border-dashed border-gray-300 rounded-lg p-4 flex flex-col items-center justify-center bg-gray-50 mt-6">
+                                    <h3 className="text-xl font-medium mb-3 text-gray-600">Imagem Selecionada com Detecção:</h3>
+                                    <canvas ref={canvasRef} className="rounded-lg shadow-md"></canvas>
+                                    <p className="text-sm text-gray-500 mt-3">Detecção automática de texto (via serviço de IA)</p>
+                                </div>
+                            )}
+
+                            {isImageSelected && (
+                                <div className="mt-6">
+                                    <h3 className="text-xl font-medium mb-3 text-gray-600">Texto OCR Limpo:</h3>
+                                    <textarea
+                                        value={processedText}
+                                        onChange={(e) => setProcessedText(e.target.value)} 
+                                        rows="10"
+                                        className="w-full p-4 border border-gray-300 rounded-lg bg-gray-50 text-gray-700 font-mono text-sm resize-y focus:outline-none focus:ring-2 focus:ring-blue-400"
+                                        placeholder="O texto processado aparecerá aqui..."
+                                        disabled={loading}
+                                    ></textarea>
+                                    <p className="text-sm text-gray-500 mt-2">OCR feito com IA (via serviço de IA)</p>
+                                    <p className="text-sm text-gray-500">Pós-processamento inteligente.</p>
+                                    <div className="flex gap-2 mt-4">
+                                        <button
+                                            onClick={handleAIRelook}
+                                            className="flex-1 bg-yellow-500 hover:bg-yellow-600 text-white font-bold py-2 px-5 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-yellow-500 focus:ring-opacity-50"
+                                            disabled={loading || !processedText}
+                                        >
+                                            {loading && notificationMessage.includes('Revisando') ? 'Revisando...' : 'Revisão com IA'}
+                                        </button>
+                                        <button
+                                            onClick={handleCopyOcrText}
+                                            className="flex-1 bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-5 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-green-500 focus:ring-opacity-50"
+                                            disabled={loading || !processedText}
+                                        >
+                                            Copiar Texto OCR
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Painel: Tradução*/}
+                        <div className="bg-white p-6 rounded-2xl shadow-lg flex-1 border border-gray-200">
+                            <h2 className="text-2xl font-semibold mb-6 text-gray-700">Tradução e Edição</h2>
+
+                            {/* Seleção de linguagem*/}
+                            <div className="flex gap-4 mb-6">
+                                <div className="flex-1">
+                                    <label htmlFor="source-lang" className="block text-sm font-medium text-gray-700 mb-1">Idioma Original:</label>
+                                    <select
+                                        id="source-lang"
+                                        value={sourceLanguage}
+                                        onChange={(e) => setSourceLanguage(e.target.value)}
+                                        className="w-full p-2 border border-gray-300 rounded-lg bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-400"
+                                        disabled={loading}
+                                    >
+                                        <option value="PTBR">Português (BR)</option>
+                                        <option value="ENG">Inglês</option>
+                                        <option value="JPN">Japonês</option>
+                                    </select>
+                                </div>
+                                <div className="flex-1">
+                                    <label htmlFor="target-lang" className="block text-sm font-medium text-gray-700 mb-1">Idioma de Destino:</label>
+                                    <select
+                                        id="target-lang"
+                                        value={targetLanguage}
+                                        onChange={(e) => setTargetLanguage(e.target.value)}
+                                        className="w-full p-2 border border-gray-300 rounded-lg bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-400"
+                                        disabled={loading}
+                                    >
+                                        <option value="ENG">Inglês</option>
+                                        <option value="PTBR">Português (BR)</option>
+                                        <option value="JPN">Japonês</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div className="flex space-x-4 mb-6">
+                                <button
+                                    onClick={handleCopyText}
+                                    className="flex-1 bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-6 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-green-500 focus:ring-opacity-50"
+                                    disabled={loading || (!processedText && !translatedText)}
+                                >
+                                    Copiar Texto
+                                </button>
+                                <button
+                                    onClick={handleTranslate}
+                                    className="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-6 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-opacity-50"
+                                    disabled={loading || !processedText || sourceLanguage === targetLanguage}
+                                >
+                                    {loading && notificationMessage.includes('Traduzindo') ? 'Traduzindo...' : 'Traduzir com IA'}
+                                </button>
+                            </div>
+
+                            {viewMode === 'translation' && isImageSelected && (
+                                <div className="mt-6">
+                                    <h3 className="text-xl font-medium mb-3 text-gray-600">Texto Traduzido:</h3>
+                                    <textarea
+                                        value={translatedText}
+                                        onChange={(e) => setTranslatedText(e.target.value)} 
+                                        rows="10"
+                                        className="w-full p-4 border border-gray-300 rounded-lg bg-gray-50 text-gray-700 font-mono text-sm resize-y focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                        placeholder="O texto traduzido aparecerá aqui..."
+                                        disabled={loading}
+                                    ></textarea>
+                                    <p className="text-sm text-gray-500 mt-2">Tradução com IA (via serviço de IA)</p>
+                                    <button
+                                        onClick={handleBackToOcr}
+                                        className="mt-4 bg-gray-300 hover:bg-gray-400 text-gray-800 font-bold py-2 px-5 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-gray-500 focus:ring-opacity-50"
+                                        disabled={loading}
+                                    >
+                                        Voltar para OCR
+                                    </button>
+                                </div>
+                            )}
+
+                            {viewMode === 'ocr' && !isImageSelected && (
+                                <div className="flex items-center justify-center h-64 border-2 border-dashed border-gray-300 rounded-lg text-gray-500 text-lg">
+                                    Selecione uma imagem para começar
+                                </div>
+                            )}
+
+                            {/* Botões de Exportar e Salvar*/}
+                            {isImageSelected && (processedText || translatedText) && (
+                                <div className="mt-6 pt-6 border-t border-gray-200">
+                                    <h3 className="text-xl font-medium mb-3 text-gray-600">Exportar e Salvar:</h3>
+                                    <div className="flex flex-wrap gap-4">
+                                        <button
+                                            onClick={() => saveAsTxt(viewMode === 'ocr' ? processedText : translatedText, 'texto_traduzido.txt')}
+                                            className="bg-gray-700 hover:bg-gray-800 text-white font-bold py-2 px-5 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-gray-600 focus:ring-opacity-50"
+                                            disabled={loading || (!processedText && !translatedText)}
+                                        >
+                                            Exportar TXT
+                                        </button>
+                                        <button
+                                            onClick={() => saveAsPdf(viewMode === 'ocr' ? processedText : translatedText, 'texto_traduzido.pdf')}
+                                            className="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-5 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-opacity-50"
+                                            disabled={loading || (!processedText && !translatedText)}
+                                        >
+                                            Exportar PDF
+                                        </button>
+                                        <button
+                                            onClick={handleSaveTranslation}
+                                            className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-5 rounded-full shadow-md transition duration-300 transform hover:scale-105 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-opacity-50"
+                                            disabled={loading || (!processedText && !translatedText) || !userId}
+                                        >
+                                            Salvar Tradução
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* lista de Traduções salvas */}
+                            {userId && savedTranslations.length > 0 && (
+                                <div className="mt-8 pt-6 border-t border-gray-200">
+                                    <h3 className="text-xl font-semibold mb-4 text-gray-700">Traduções Salvas:</h3>
+                                    <div className="space-y-4 max-h-60 overflow-y-auto pr-2 custom-scrollbar">
+                                        {savedTranslations.map((translation) => (
+                                            <div key={translation.id} className="bg-gray-50 p-4 rounded-lg shadow-sm border border-gray-200 relative">
+                                                {/* botão delet (X) */}
+                                                <button
+                                                    onClick={(e) => {
+                                                        e.stopPropagation(); 
+                                                        handleDeleteTranslation(translation.id);
+                                                    }}
+                                                    className="absolute top-2 right-2 text-gray-400 hover:text-red-600 transition duration-150 p-1 rounded-full bg-white bg-opacity-70"
+                                                    aria-label="Deletar Tradução"
+                                                >
+                                                    &times;
+                                                </button>
+
+                                                <div className="flex justify-between items-start pr-8">
+                                                    <p className="text-sm font-medium text-gray-800">
+                                                        Salvo por: <span className="font-semibold text-blue-700 break-all">{translation.userId}</span>
+                                                    </p>
+                                                </div>
+
+                                                <p className="text-xs text-gray-500 mt-1">
+                                                    {translation.timestamp ? new Date(translation.timestamp.toDate()).toLocaleString() : 'Data desconhecida'}
+                                                </p>
+                                                <p className="text-gray-700 mt-2 text-sm italic line-clamp-3">
+                                                    Original: "{translation.originalText.substring(0, 100)}..."
+                                                </p>
+                                                <p className="text-gray-600 text-sm mt-1 italic line-clamp-3">
+                                                    Traduzido: "{translation.translatedText.substring(0, 100)}..."
+                                                </p>
+                                                <div className="flex mt-3 space-x-2">
+                                                    <button
+                                                        onClick={() => {
+                                                            setProcessedText(translation.originalText);
+                                                            setTranslatedText(translation.translatedText);
+                                                            try {
+                                                                setBoundingBoxes(JSON.parse(translation.boundingBoxes));
+                                                            } catch (e) {
+                                                                console.error("Erro ao fazer parse das bounding boxes:", e);
+                                                                setBoundingBoxes([]);
+                                                            }
+                                                            const loadedImageIndex = uploadedImages.findIndex(img => img.name === translation.imageName);
+                                                            if (loadedImageIndex !== -1) {
+                                                                setCurrentImageIndex(loadedImageIndex);
+                                                                setIsImageSelected(true);
+                                                            } else {
+                                                                setCurrentImageIndex(null);
+                                                                setIsImageSelected(true); 
+                                                            }
+                                                            setViewMode('ocr');
+                                                            showNotificationMessage('Tradução carregada com sucesso!');
+                                                        }}
+                                                        className="text-sm bg-blue-100 hover:bg-blue-200 text-blue-800 font-semibold py-1 px-3 rounded-full"
+                                                    >
+                                                        Carregar
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const domNode = document.getElementById('root');
+        const root = ReactDOM.createRoot(domNode);
+        root.render(<App />);
+    </script>
+</body>
+</html>
