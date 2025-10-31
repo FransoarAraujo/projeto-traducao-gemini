@@ -117,6 +117,3 @@ A aplicação utiliza o Firebase para persistência (salvamento de traduções).
 ---
 
 Made by **Fransoar Araújo**
-
-
-
